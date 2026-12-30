@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Myanmar Bible Library</string>
+    <string name="search_hint">စာအုပ်နာမည်ဖြင့် ရှာဖွေရန်</string>
+    <string name="no_results">စာအုပ် မတွေ့ပါ</string>
+</resources>
