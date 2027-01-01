@@ -13,6 +13,8 @@
         color: #172033;
       }
       body { margin: 0; }
+      html,
+      body { overscroll-behavior-y: none; }
       header {
         padding: 24px;
         background: #163b6b;
@@ -109,6 +111,7 @@
       }
       #pdf-pages {
         width: 100%;
+        max-width: 100%;
         min-height: 0;
         flex: 1 1 auto;
         padding: 8px 0;
@@ -116,11 +119,18 @@
         background: #e5eaf1;
         overflow-y: auto;
         overflow-x: hidden;
-        overscroll-behavior: contain;
-        touch-action: pan-y pinch-zoom;
+        overflow-y: scroll;
+        overscroll-behavior-y: contain;
+        touch-action: pan-y;
         -webkit-overflow-scrolling: touch;
         cursor: grab;
+        contain: strict;
+        isolation: isolate;
       }
+      #pdf-pages,
+      #pdf-pages *,
+      .pdf-page canvas { touch-action: pan-y; }
+      .pdf-page canvas { pointer-events: none; }
       #pdf-pages.dragging { cursor: grabbing; }
       .pdf-page {
         width: min(calc(100% - 24px), var(--page-width, 800px));
