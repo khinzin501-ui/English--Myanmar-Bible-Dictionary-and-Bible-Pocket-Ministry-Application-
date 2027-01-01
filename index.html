@@ -94,6 +94,7 @@
         text-overflow: ellipsis;
         white-space: nowrap;
       }
+      #pdf-status { color: white; font-size: 13px; white-space: nowrap; }
       .viewer-bar button,
       .viewer-bar a {
         min-height: 38px;
@@ -106,18 +107,33 @@
         cursor: pointer;
         font: inherit;
       }
-      #pdf-frame {
-        display: block;
+      #pdf-pages {
         width: 100%;
-        height: auto;
         min-height: 0;
         flex: 1 1 auto;
-        border: 0;
-        background: white;
-        overflow: auto;
+        padding: 8px 0;
+        box-sizing: border-box;
+        background: #e5eaf1;
+        overflow-y: auto;
+        overflow-x: hidden;
         overscroll-behavior: contain;
-        touch-action: pan-y;
+        touch-action: pan-y pinch-zoom;
         -webkit-overflow-scrolling: touch;
+        cursor: grab;
+      }
+      #pdf-pages.dragging { cursor: grabbing; }
+      .pdf-page {
+        width: min(calc(100% - 24px), var(--page-width, 800px));
+        margin: 8px auto;
+        overflow: hidden;
+        background: white;
+        box-shadow: 0 1px 6px rgb(23 32 51 / 18%);
+      }
+      .pdf-page canvas { display: block; width: 100%; height: 100%; }
+      .pdf-viewer-message {
+        margin: 24px;
+        color: #334155;
+        text-align: center;
       }
       @media (max-width: 520px) {
         header { padding: 18px 12px; }
@@ -143,21 +159,29 @@
     <dialog id="pdf-dialog" aria-label="PDF viewer">
       <div class="viewer-bar">
         <strong id="pdf-title"></strong>
+        <span id="pdf-status" aria-live="polite">PDF ဖွင့်နေပါသည်...</span>
         <a id="pdf-download" href="#" download>Download</a>
         <button id="pdf-close" type="button" aria-label="Close PDF viewer">ပိတ်မည်</button>
       </div>
-      <iframe id="pdf-frame" title="PDF document"></iframe>
+      <div id="pdf-pages" role="region" aria-label="PDF စာမျက်နှာများ" tabindex="0"></div>
     </dialog>
     <script>
       const search = document.querySelector("#search");
       const list = document.querySelector("#pdf-list");
       const status = document.querySelector("#status");
       const dialog = document.querySelector("#pdf-dialog");
-      const frame = document.querySelector("#pdf-frame");
+      const pdfPages = document.querySelector("#pdf-pages");
       const pdfTitle = document.querySelector("#pdf-title");
+      const pdfStatus = document.querySelector("#pdf-status");
       const pdfDownload = document.querySelector("#pdf-download");
       const closeButton = document.querySelector("#pdf-close");
       let resources = [];
+      let pdfJsPromise;
+      let pdfLoadingTask;
+      let pageObserver;
+      let pageCleanupObserver;
+      let renderGeneration = 0;
+      let dragStart;
 
       function encodePdfPath(name) {
         return name.split("/").map(encodeURIComponent).join("/");
@@ -167,6 +191,153 @@
         return item.name.toLocaleLowerCase().endsWith(".pdf")
           ? item.name
           : `${item.name}.pdf`;
+      }
+
+      function loadPdfJs() {
+        if (!pdfJsPromise) {
+          pdfJsPromise = import("./vendor/pdfjs/build/pdf.min.mjs").then((pdfjs) => {
+            pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+              "./vendor/pdfjs/build/pdf.worker.min.mjs",
+              document.baseURI
+            ).href;
+            return pdfjs;
+          });
+        }
+        return pdfJsPromise;
+      }
+
+      function cancelPdfRender() {
+        renderGeneration += 1;
+        pageObserver?.disconnect();
+        pageCleanupObserver?.disconnect();
+        pageObserver = null;
+        pageCleanupObserver = null;
+        dragStart = null;
+        pdfPages.classList.remove("dragging");
+        if (pdfLoadingTask) {
+          const task = pdfLoadingTask;
+          pdfLoadingTask = null;
+          task.destroy().catch((error) => console.error("PDF cleanup failed:", error));
+        }
+      }
+
+      async function renderPage(pdf, pageElement, generation) {
+        if (pageElement.dataset.rendering || pageElement.dataset.rendered) return;
+        pageElement.dataset.rendering = "true";
+        const pageNumber = Number(pageElement.dataset.pageNumber);
+        try {
+          const page = await pdf.getPage(pageNumber);
+          if (generation !== renderGeneration) return;
+
+          const baseViewport = page.getViewport({ scale: 1 });
+          const availableWidth = Math.max(1, pdfPages.clientWidth - 32);
+          const scale = Math.min(availableWidth / baseViewport.width, 2);
+          const viewport = page.getViewport({ scale });
+          const outputScale = Math.min(window.devicePixelRatio || 1, 2);
+          const canvas = document.createElement("canvas");
+          const context = canvas.getContext("2d", { alpha: false });
+          if (!context) throw new Error("Canvas rendering is unavailable");
+
+          pageElement.style.setProperty("--page-width", `${viewport.width}px`);
+          pageElement.style.aspectRatio = `${viewport.width} / ${viewport.height}`;
+          canvas.width = Math.ceil(viewport.width * outputScale);
+          canvas.height = Math.ceil(viewport.height * outputScale);
+          pageElement.replaceChildren(canvas);
+          await page.render({
+            canvas,
+            canvasContext: context,
+            viewport,
+            transform: outputScale === 1 ? null : [outputScale, 0, 0, outputScale, 0, 0],
+          }).promise;
+          if (generation !== renderGeneration) return;
+          pageElement.dataset.rendered = "true";
+          delete pageElement.dataset.rendering;
+          pdfStatus.textContent = `${pageNumber} / ${pdf.numPages}`;
+          const bounds = pageElement.getBoundingClientRect();
+          const viewerBounds = pdfPages.getBoundingClientRect();
+          if (bounds.bottom < viewerBounds.top - 1200 || bounds.top > viewerBounds.bottom + 1200) {
+            canvas.width = 0;
+            canvas.height = 0;
+            pageElement.replaceChildren();
+            delete pageElement.dataset.rendered;
+          }
+        } catch (error) {
+          delete pageElement.dataset.rendering;
+          if (generation === renderGeneration) {
+            console.error(`PDF page ${pageNumber} failed to render:`, error);
+            pageElement.textContent = `စာမျက်နှာ ${pageNumber} ကို ဖွင့်၍မရပါ။`;
+          }
+        }
+      }
+
+      async function showPdf(item) {
+        cancelPdfRender();
+        const generation = renderGeneration;
+        pdfPages.replaceChildren();
+        pdfStatus.textContent = "PDF ဖွင့်နေပါသည်...";
+        try {
+          const pdfjs = await loadPdfJs();
+          if (generation !== renderGeneration) return;
+          const loadingTask = pdfjs.getDocument({
+            url: encodePdfPath(item.file),
+            cMapUrl: new URL("./vendor/pdfjs/cmaps/", document.baseURI).href,
+            cMapPacked: true,
+            standardFontDataUrl: new URL("./vendor/pdfjs/standard_fonts/", document.baseURI).href,
+            wasmUrl: new URL("./vendor/pdfjs/wasm/", document.baseURI).href,
+          });
+          pdfLoadingTask = loadingTask;
+          const pdf = await loadingTask.promise;
+          if (generation !== renderGeneration) {
+            await pdf.destroy();
+            return;
+          }
+
+          const firstPage = await pdf.getPage(1);
+          const firstViewport = firstPage.getViewport({ scale: 1 });
+          const fragment = document.createDocumentFragment();
+          for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+            const pageElement = document.createElement("div");
+            pageElement.className = "pdf-page";
+            pageElement.dataset.pageNumber = String(pageNumber);
+            pageElement.style.aspectRatio = `${firstViewport.width} / ${firstViewport.height}`;
+            fragment.append(pageElement);
+          }
+          pdfPages.append(fragment);
+          pdfStatus.textContent = `0 / ${pdf.numPages}`;
+
+          pageObserver = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+              if (entry.isIntersecting) {
+                renderPage(pdf, entry.target, generation);
+              }
+            }
+          }, { root: pdfPages, rootMargin: "1200px 0px" });
+          pageCleanupObserver = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting && entry.target.dataset.rendered) {
+                const canvas = entry.target.querySelector("canvas");
+                if (canvas) {
+                  canvas.width = 0;
+                  canvas.height = 0;
+                }
+                entry.target.replaceChildren();
+                delete entry.target.dataset.rendered;
+              }
+            }
+          }, { root: pdfPages, rootMargin: "1200px 0px" });
+          pdfPages.querySelectorAll(".pdf-page").forEach((pageElement) => {
+            pageObserver.observe(pageElement);
+            pageCleanupObserver.observe(pageElement);
+          });
+        } catch (error) {
+          if (generation !== renderGeneration) return;
+          console.error("PDF viewer failed to open:", error);
+          pdfStatus.textContent = "PDF ဖွင့်၍မရပါ။ Download ကို အသုံးပြုပါ။";
+          const message = document.createElement("p");
+          message.className = "pdf-viewer-message";
+          message.textContent = "PDF ကို ဖွင့်၍မရပါ။ အပေါ်ရှိ Download ခလုတ်ကို အသုံးပြုပါ။";
+          pdfPages.replaceChildren(message);
+        }
       }
 
       async function downloadPdf(item, link) {
@@ -197,14 +368,15 @@
       function openPdf(item) {
         const path = encodePdfPath(item.file);
         pdfTitle.textContent = item.name;
+        pdfStatus.textContent = "PDF ဖွင့်နေပါသည်...";
         pdfDownload.href = path;
         pdfDownload.download = downloadFilename(item);
         pdfDownload.onclick = (event) => {
           event.preventDefault();
           downloadPdf(item, pdfDownload);
         };
-        frame.src = `${path}#page=1&zoom=page-width&toolbar=1&navpanes=1`;
         dialog.showModal();
+        showPdf(item);
       }
 
       function render() {
@@ -276,9 +448,29 @@
 
       search.addEventListener("input", render);
 
+      pdfPages.addEventListener("pointerdown", (event) => {
+        if (event.pointerType !== "mouse" || event.button !== 0) return;
+        dragStart = { pointerId: event.pointerId, y: event.clientY, scrollTop: pdfPages.scrollTop };
+        pdfPages.setPointerCapture(event.pointerId);
+        pdfPages.classList.add("dragging");
+        event.preventDefault();
+      });
+      pdfPages.addEventListener("pointermove", (event) => {
+        if (dragStart?.pointerId === event.pointerId) {
+          pdfPages.scrollTop = dragStart.scrollTop + dragStart.y - event.clientY;
+        }
+      });
+      for (const eventName of ["pointerup", "pointercancel", "lostpointercapture"]) {
+        pdfPages.addEventListener(eventName, () => {
+          dragStart = null;
+          pdfPages.classList.remove("dragging");
+        });
+      }
+
       closeButton.addEventListener("click", () => dialog.close());
       dialog.addEventListener("close", () => {
-        frame.removeAttribute("src");
+        cancelPdfRender();
+        pdfPages.replaceChildren();
       });
       dialog.addEventListener("click", (event) => {
         if (event.target === dialog) dialog.close();
