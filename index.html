@@ -63,18 +63,23 @@
       .download { background: #edf3fa; color: #163b6b; }
       .empty { grid-column: 1 / -1; color: #526173; }
       #pdf-dialog {
+        display: flex;
+        flex-direction: column;
         width: min(1200px, calc(100vw - 24px));
         height: min(900px, calc(100vh - 24px));
+        height: min(900px, calc(100dvh - 24px));
         max-width: none;
         max-height: none;
         padding: 0;
         border: 0;
         border-radius: 12px;
         overflow: hidden;
+        box-sizing: border-box;
       }
       #pdf-dialog::backdrop { background: rgb(15 23 42 / 75%); }
       .viewer-bar {
-        height: 52px;
+        min-height: 52px;
+        flex: 0 0 52px;
         display: flex;
         align-items: center;
         gap: 8px;
@@ -102,10 +107,17 @@
         font: inherit;
       }
       #pdf-frame {
+        display: block;
         width: 100%;
-        height: calc(100% - 52px);
+        height: auto;
+        min-height: 0;
+        flex: 1 1 auto;
         border: 0;
         background: white;
+        overflow: auto;
+        overscroll-behavior: contain;
+        touch-action: pan-y;
+        -webkit-overflow-scrolling: touch;
       }
       @media (max-width: 520px) {
         header { padding: 18px 12px; }
@@ -113,6 +125,7 @@
         #pdf-dialog {
           width: 100vw;
           height: 100vh;
+          height: 100dvh;
           border-radius: 0;
         }
       }
